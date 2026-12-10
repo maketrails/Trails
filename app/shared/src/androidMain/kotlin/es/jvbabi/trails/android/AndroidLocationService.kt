@@ -40,22 +40,30 @@ class AndroidLocationService: Service(), LocationListenerCompat, KoinComponent {
     private val devicesRepository by inject<DevicesRepository>()
     private val keyValueRepository by inject<KeyValueRepository>()
     private val trailsServerRepository by inject<TrailsServerRepository>()
-    private val applicationRepository by inject<ApplicationRepository>()
 
     companion object {
         private const val NOTIFICATION_ID = 1
 
-        /** Update interval while the app is in the foreground. */
-        private const val FOREGROUND_INTERVAL_MILLIS = 10_000L
+        /** Update interval, in the foreground and the background alike. */
+        private const val INTERVAL_MILLIS = 10_000L
 
-        /** Update interval while the app is in the background. */
-        private const val BACKGROUND_INTERVAL_MILLIS = 60_000L
+        /** Fixes less accurate than this are dropped while accurate ones keep coming. */
+        private const val MAX_ACCURACY_METERS = 50f
+
+        /**
+         * Once no accurate fix has been accepted for this long, an inaccurate one is taken
+         * anyway, so a device without a GPS view (indoors, underground) doesn't freeze in place.
+         */
+        private const val ACCURATE_FIX_TIMEOUT_MILLIS = 5 * 60_000L
 
         private val _isRunning = MutableStateFlow(false)
         val isRunning: StateFlow<Boolean> = _isRunning.asStateFlow()
     }
 
     private lateinit var locationManager: LocationManager
+
+    /** Elapsed realtime (ms since boot) of the last fix that was stored, or null before the first one. */
+    private var lastStoredFixElapsedRealtimeMillis: Long? = null
 
     private var foregroundStarted = false
 
@@ -129,15 +137,12 @@ class AndroidLocationService: Service(), LocationListenerCompat, KoinComponent {
         _isRunning.value = true
         snapshotRepository.startSnapshotCollection(serviceScope)
         serviceScope.launch {
-            combine(
-                applicationRepository.getApplicationForegroundState(),
-                keyValueRepository.get(Key.MinimumMovementDistanceToNextSnapshot)
-                    .map { it ?: Key.MinimumMovementDistanceToNextSnapshot.defaultValue },
-            ) { inForeground, minimumDistance -> inForeground to minimumDistance }
+            keyValueRepository.get(Key.MinimumMovementDistanceToNextSnapshot)
+                .map { it ?: Key.MinimumMovementDistanceToNextSnapshot.defaultValue }
                 .distinctUntilChanged()
-                .collect { (inForeground, minimumDistance) ->
+                .collect { minimumDistance ->
                     withContext(Dispatchers.Main) {
-                        requestLocationUpdates(inForeground, minimumDistance)
+                        requestLocationUpdates(minimumDistance)
                     }
                 }
         }
@@ -146,29 +151,22 @@ class AndroidLocationService: Service(), LocationListenerCompat, KoinComponent {
     /**
      * (Re-)registers this service for location updates. A new request replaces the previous one.
      *
-     * While the app is in the foreground the user is looking at the map, so fixes come often and
-     * accurate. In the background, the platform may fall back to cheaper sources and deliver
-     * fixes less often.
+     * Fixes are requested with high accuracy in the background too: the recorded trail is looked
+     * at afterwards and has to be precise, and coarse Wi-Fi/cell positions made it jump around.
      *
-     * In both cases the minimum movement distance is handed to the provider instead of being
-     * applied only after the fact, so a device lying still gets no updates at all and the
-     * platform can save power accordingly.
+     * The minimum movement distance is handed to the provider instead of being applied only after
+     * the fact, so a device lying still gets no updates at all and the platform can save power
+     * accordingly.
      */
     @SuppressLint("MissingPermission")
-    private fun requestLocationUpdates(inForeground: Boolean, minimumDistanceInMeters: Int) {
-        val request = if (inForeground) {
-            LocationRequestCompat.Builder(FOREGROUND_INTERVAL_MILLIS)
-                .setQuality(LocationRequestCompat.QUALITY_HIGH_ACCURACY)
-        } else {
-            LocationRequestCompat.Builder(BACKGROUND_INTERVAL_MILLIS)
-                .setQuality(LocationRequestCompat.QUALITY_BALANCED_POWER_ACCURACY)
-                .setMinUpdateIntervalMillis(FOREGROUND_INTERVAL_MILLIS)
-        }
+    private fun requestLocationUpdates(minimumDistanceInMeters: Int) {
+        val request = LocationRequestCompat.Builder(INTERVAL_MILLIS)
+            .setQuality(LocationRequestCompat.QUALITY_HIGH_ACCURACY)
             .setMinUpdateDistanceMeters(minimumDistanceInMeters.toFloat())
             .build()
 
-        // The fused provider (Android 12+) is the only one that honours the requested quality and
-        // can use Wi-Fi, cell and sensors instead of the GPS chip. Older devices stay on GPS.
+        // The fused provider (Android 12+) combines GPS with sensors and keeps delivering while
+        // the GPS chip has no view of the sky. Older devices stay on GPS.
         val provider =
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && LocationManager.FUSED_PROVIDER in locationManager.allProviders) {
                 LocationManager.FUSED_PROVIDER
@@ -176,13 +174,31 @@ class AndroidLocationService: Service(), LocationListenerCompat, KoinComponent {
 
         try {
             LocationManagerCompat.requestLocationUpdates(locationManager, provider, request, this, mainLooper)
-            Logger.d { "Requesting location updates from $provider (foreground: $inForeground, min distance: $minimumDistanceInMeters m)" }
+            Logger.d { "Requesting location updates from $provider (min distance: $minimumDistanceInMeters m)" }
         } catch (unlikely: SecurityException) {
             Log.e("LocationService", "Missing permission: $unlikely")
         }
     }
 
+    /**
+     * Whether [location] is accurate enough to be stored. Inaccurate fixes are dropped, unless no
+     * fix has been stored for [ACCURATE_FIX_TIMEOUT_MILLIS] — a rough position then still beats
+     * a stale one.
+     */
+    private fun shouldStore(location: Location): Boolean {
+        if (location.hasAccuracy() && location.accuracy <= MAX_ACCURACY_METERS) return true
+        val lastStored = lastStoredFixElapsedRealtimeMillis ?: return true
+        return location.elapsedRealtimeMillisCompat() - lastStored >= ACCURATE_FIX_TIMEOUT_MILLIS
+    }
+
+    private fun Location.elapsedRealtimeMillisCompat(): Long = elapsedRealtimeNanos / 1_000_000
+
     override fun onLocationChanged(location: Location) {
+        if (!shouldStore(location)) {
+            Logger.d { "Dropping inaccurate location (accuracy: ${location.accuracy} m, provider: ${location.provider})" }
+            return
+        }
+        lastStoredFixElapsedRealtimeMillis = location.elapsedRealtimeMillisCompat()
         serviceScope.launch {
             locationRepository.storeLocation(
                 latitude = location.latitude,
