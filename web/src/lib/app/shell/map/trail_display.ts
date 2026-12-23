@@ -47,8 +47,19 @@ const CHUNK = 64;
 /** One degree of latitude in metres, near enough for choosing a rung. */
 const METRES_PER_DEGREE = 111_320;
 
-/** What the web mercator projection covers per pixel at zoom 0, in metres. */
-const METRES_PER_PIXEL_AT_ZERO = 156_543.03392;
+/**
+ * What the web mercator projection covers per pixel at zoom 0, in metres. Mapbox GL
+ * counts its zoom in tiles of 512 pixels, so this is half of the figure usually quoted,
+ * which belongs to tiles of 256.
+ */
+const METRES_PER_PIXEL_AT_ZERO = 78_271.51696;
+
+/**
+ * How far apart two drawn points have to be, in screen pixels. Half a pixel rather than
+ * a whole one because each rung is thinned from a finer one: what they leave out adds up
+ * to at most twice the last rung's tolerance, which this keeps within a single pixel.
+ */
+export const DETAIL_PIXELS = 0.5;
 
 /**
  * Where a position sits *on* a drawn track: the stretch starting at [index], and how
@@ -100,7 +111,7 @@ export const EMPTY_TRACK: DisplayTrack = {
 export type TrailBounds = [number, number, number, number];
 
 export interface TrailView {
-    /** How much ground one screen pixel covers, in degrees. Zero draws every point. */
+    /** How close together two points may be before one is left out, in degrees. Zero draws every point. */
     tolerance: number;
     /** What to clip to, or `null` to draw the track wherever it runs. */
     bounds: TrailBounds | null;
@@ -159,10 +170,7 @@ export function segmentCrosses(
     return enter <= leave;
 }
 
-/**
- * How much ground a screen pixel covers at [zoom] and [latitude], in degrees — below
- * which a reader cannot tell two positions apart.
- */
+/** How much ground [pixels] on screen cover at [zoom] and [latitude], in degrees. */
 export function toleranceFor(zoom: number, latitude: number, pixels = 1): number {
     const metres = (METRES_PER_PIXEL_AT_ZERO * Math.cos((latitude * Math.PI) / 180)) / Math.pow(2, zoom);
     return (metres * pixels) / METRES_PER_DEGREE;
@@ -216,9 +224,13 @@ export function createTrailSource(points: HistoryPoint[]): TrailSource {
     /** Rungs already built, by how many doublings above the finest they stand. */
     const rungs = new Map<number, Rung>();
 
-    /** Which rung a tolerance falls on. Doubling steps, so a small zoom reuses a rung. */
+    /**
+     * Which rung a tolerance falls on. Doubling steps, so a small zoom reuses a rung.
+     * Rounded down: a tolerance between two rungs gets the finer one, never a line
+     * coarser than it asked for.
+     */
     const stepFor = (tolerance: number) =>
-        tolerance <= FINEST_TOLERANCE ? 0 : Math.ceil(Math.log2(tolerance / FINEST_TOLERANCE));
+        tolerance <= FINEST_TOLERANCE ? 0 : Math.floor(Math.log2(tolerance / FINEST_TOLERANCE));
 
     /** The recorded history as a rung. Built at most once, and only if a view asks. */
     let baseRung: Rung | null = null;

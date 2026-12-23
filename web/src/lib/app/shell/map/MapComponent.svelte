@@ -18,6 +18,7 @@
         positionAtTime,
         recordedAt,
         timeAt,
+        DETAIL_PIXELS,
         toleranceFor,
         type DisplayTrack,
         type TrackPosition,
@@ -675,7 +676,7 @@
         }
 
         return {
-            tolerance: toleranceFor(currentMap.getZoom(), currentMap.getCenter().lat),
+            tolerance: toleranceFor(currentMap.getZoom(), currentMap.getCenter().lat, DETAIL_PIXELS),
             bounds: [lngFrom, south - padLat, lngTo, north + padLat]
         };
     }
