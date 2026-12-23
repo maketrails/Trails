@@ -1,6 +1,6 @@
 import {describe, expect, it} from "vitest";
 import type {HistoryPoint} from "#lib/api/history/history_repository.ts";
-import {createTrailSource, segmentCrosses, type TrailBounds} from "./trail_display";
+import {createTrailSource, DETAIL_PIXELS, segmentCrosses, toleranceFor, type TrailBounds} from "./trail_display";
 
 const VIEW: TrailBounds = [0, 0, 1, 1];
 
@@ -86,5 +86,62 @@ describe("clipping a trail to the view", () => {
         const drawn = clipped(track([[-3, 3], [-2, 3], [2, 3], [3, 3]]), VIEW);
 
         expect(drawn.coordinates).toEqual([]);
+    });
+});
+
+describe("choosing the detail for a zoom", () => {
+    it("measures a pixel the way mapbox does, with the world 512 pixels wide at zoom 0", () => {
+        expect(toleranceFor(0, 0, 512)).toBeCloseTo(360, 1);
+        expect(toleranceFor(3, 0, 512)).toBeCloseTo(360 / 8, 1);
+    });
+
+    it("keeps points that are a pixel apart, at every zoom", () => {
+        for (let zoom = 8; zoom <= 16; zoom += 0.25) {
+            const pixel = toleranceFor(zoom, 0);
+            const points = track(Array.from({length: 50}, (_, i) => [i * pixel, (i % 2) * pixel]));
+
+            const drawn = createTrailSource(points).drawnFor({
+                tolerance: toleranceFor(zoom, 0, DETAIL_PIXELS),
+                bounds: null,
+            });
+
+            expect(drawn.coordinates).toHaveLength(points.length);
+        }
+    });
+
+    it("leaves out no point further than a pixel from a drawn one, however far the reader zoomed out", () => {
+        // A dense, winding track, with each rung built from the one before it.
+        const points = track(Array.from({length: 5_000}, (_, i) => [i * 2e-6, Math.sin(i / 40) * 1e-3]));
+        const source = createTrailSource(points);
+
+        for (let zoom = 19; zoom >= 9; zoom -= 0.5) {
+            const pixel = toleranceFor(zoom, 0);
+            const {coordinates, sources} = source.drawnFor({
+                tolerance: toleranceFor(zoom, 0, DETAIL_PIXELS),
+                bounds: null,
+            });
+
+            // Measured against the drawn point before it, the one it was left out for.
+            let at = 0;
+            let furthest = 0;
+            points.forEach((p, i) => {
+                while (at + 1 < sources.length && sources[at + 1] <= i) at++;
+                const [lng, lat] = coordinates[at];
+                furthest = Math.max(furthest, Math.hypot(lng - p.longitude, lat - p.latitude));
+            });
+            expect(furthest).toBeLessThanOrEqual(pixel);
+        }
+    });
+
+    it("still thins what cannot be told apart", () => {
+        const pixel = toleranceFor(12, 0);
+        const points = track(Array.from({length: 1_000}, (_, i) => [i * pixel * 0.01, 0]));
+
+        const drawn = createTrailSource(points).drawnFor({
+            tolerance: toleranceFor(12, 0, DETAIL_PIXELS),
+            bounds: null,
+        });
+
+        expect(drawn.coordinates.length).toBeLessThan(100);
     });
 });
